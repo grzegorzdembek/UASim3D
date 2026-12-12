@@ -1,10 +1,26 @@
+/**
+ * @file main_2.cpp
+ * @brief Punkt wejścia symulatora akustycznego UASim3D oraz obsługa okna OpenGL i GUI.
+ *
+ * Odpowiada za:
+ *   - inicjalizację kontekstu GLFW, GLEW oraz interfejsu użytkownika Dear ImGui,
+ *   - wczytanie wejściowego sygnału akustycznego z pliku CSV i podział na okna emisji,
+ *   - sterowanie kamerą 3D w przestrzeni zbiornika wodnego,
+ *   - uruchamianie kroków symulacji fizycznej (`StepSimulation`) dla kolejnych okien,
+ *   - renderowanie sceny 3D oraz paneli kontrolnych i diagnostycznych GUI,
+ *   - eksport zarejestrowanego na hydrofonie sygnału wyjściowego do pliku CSV (`writeMicCsv`).
+ */
+
 #define _CRT_SECURE_NO_WARNINGS
 #include "hmain.hpp"
 
 #define M_PI 3.1415
+
 using std::shared_ptr;
-// float dt = 0.00001f;
-//float T2 = 0;
+
+// ============================================================================
+// Zmienne globalne stanu symulacji i danych sygnałowych
+// ============================================================================
 
 int test = 0;
 
@@ -13,12 +29,30 @@ std::vector<float> time_T2_prev;
 
 bool serio_first = true;
 
-// WAZNE DANE
+/// Czas symulacji, jaki upłynął od momentu emisji bieżącego okna [s].
 float time_passed = 0.0f;
+
+/// Długość pojedynczego okna czasowego podziału sygnału wejściowego [ms].
 float window_ms = 1.0f;
-// dane z csv
-std::vector<double> tSec; // czas w sekundach (po przeskalowaniu)
-std::vector<float> y;     // warto�ci pr�bek (2. kolumna)
+
+/// Wczytane znaczniki czasowe wejściowego sygnału akustycznego [s].
+std::vector<double> tSec;
+
+/// Wczytane wartości próbek wejściowego sygnału akustycznego.
+std::vector<float> y;
+
+/// Flaga aktywności pętli obliczeń fizycznych (sterowana przyciskami Start/Stop w GUI).
+bool simulate = false;
+
+/// Flaga inicjalizacji nowego czoła fali dla kolejnego okna emisji.
+bool first = true;
+
+/// Średnie lub szczytowe amplitudy kolejnych okien czasowych sygnału wejściowego.
+std::vector<float> winMean;
+
+// ============================================================================
+// Parametry okna aplikacji, kamery 3D oraz pomiaru FPS
+// ============================================================================
 
 int screen_width = 1280;
 int screen_height = 720;
@@ -37,25 +71,23 @@ float fov = 45.0f;
 float deltaTime = 0.0f;
 float lastFrame = 0.0f;
 
-bool simulate = false;
-
-std::vector<Triangle> microphone;
-std::vector<Triangle> source_tri;
-
-// fala mikrofon i zrodlo
-static MeshGL gWaveGL, gMicGL, gSrcGL;
-
-// do FPS
 int frameCount = 0;
 double previousTime = 0.0;
 double fps = 0.0;
 
-bool first = true;
+// ============================================================================
+// Obiekty sceny 3D oraz bufory siatek OpenGL
+// ============================================================================
 
-std::vector<float> winMean; // �rednie z okien X ms
+std::vector<Triangle> microphone;
+std::vector<Triangle> source_tri;
 
+static MeshGL gWaveGL, gMicGL, gSrcGL;
+
+/// Zbiornik wodny o domyślnych wymiarach 20 m x 6 m x 15 m z testowym pofalowanym dnem.
 WaterTank tank(20.0f, 6.0f, 15.0f, WaterTank::BOTTOM_TEST);
 
+/// Pomocnicza definicja prostopadłościennej przeszkody w przestrzeni sceny.
 Cuboid_dimensions Obstacle
 {
     0.3f, 0.7f, 0.7f,   // width, height, depth
@@ -66,21 +98,25 @@ SoundSource source;
 Microphone Mic;
 std::shared_ptr<Wave> current_wave;
 
-bool write_two_vectors_csv(const std::string &filepath,
-                           const std::vector<float> &test_T,
-                           const std::vector<float> &test_T2,
-                           int precision = 5,
-                           char sep = ',',
-                           bool truncate_values = false)
+// ============================================================================
+// Obsługa plików CSV (eksport wyników oraz import sygnału wejściowego)
+// ============================================================================
+
+/// Zapisuje dwa wektory zmiennoprzecinkowe `test_T` oraz `test_T2` do pliku CSV.
+bool write_two_vectors_csv(const std::string& filepath,
+    const std::vector<float>& test_T,
+    const std::vector<float>& test_T2,
+    int precision = 5,
+    char sep = ',',
+    bool truncate_values = false)
 {
     std::ofstream out(filepath);
     if (!out.is_open())
+    {
         return false;
+    }
 
-    // kropka jako separator
     out.imbue(std::locale::classic());
-
-    // nag��wek
     out << "T" << sep << "T2\n";
 
     const std::size_t n = std::max(test_T.size(), test_T2.size());
@@ -88,22 +124,18 @@ bool write_two_vectors_csv(const std::string &filepath,
 
     for (std::size_t i = 0; i < n; ++i)
     {
-        // Kolumna 1 (T)
         if (i < test_T.size() && std::isfinite(test_T[i]))
         {
             double v = test_T[i];
             out << v;
         }
-        // Separator
         out << sep;
 
-        // Kolumna 2 (T2)
         if (i < test_T2.size() && std::isfinite(test_T2[i]))
         {
             double v = test_T2[i];
             out << v;
         }
-
         out << '\n';
     }
 
@@ -111,12 +143,14 @@ bool write_two_vectors_csv(const std::string &filepath,
     return out.good();
 }
 
-// do separatora
-static inline char detect_sep(const std::string &line)
+/// Wykrywa separator kolumn CSV (`;` lub `,`) na podstawie zawartości pojedynczego wiersza.
+static inline char detect_sep(const std::string& line)
 {
     return (line.find(';') != std::string::npos) ? ';' : ',';
 }
 
+/// Uzupełnia oś czasu próbkami zerowymi z krokiem `inv_fp`, sortuje i scala zdarzenia
+/// zarejestrowane na mikrofonie, a następnie zapisuje przebieg `(time, value)` do pliku CSV.
 bool writeMicCsv(const std::string& path = write_file)
 {
     if (Mic.gMicEvents.empty())
@@ -125,7 +159,7 @@ bool writeMicCsv(const std::string& path = write_file)
         return false;
     }
 
-    // Automatycznie utworz folder "output", jesli jeszcze nie istnieje na dysku
+    // Automatyczne utworzenie katalogu docelowego (np. "output"), jeśli nie istnieje
     std::filesystem::path p(path);
     if (p.has_parent_path())
     {
@@ -138,12 +172,14 @@ bool writeMicCsv(const std::string& path = write_file)
         Mic.gMicEvents.push_back({ q5_inter(current_wave->inv_fp, t), 0 });
     }
 
-    // posortuj po czasie
+    // Sortowanie próbek rosnąco względem czasu odbioru
     std::sort(Mic.gMicEvents.begin(), Mic.gMicEvents.end(),
         [](const MicSample& a, const MicSample& b)
-        { return a.t < b.t; });
+        {
+            return a.t < b.t;
+        });
 
-    // scal duplikaty czasow (dokladnie rowne) przez sumowanie wartosci
+    // Scalenie próbek o identycznym znaczniku czasowym przez sumowanie ich amplitud
     std::vector<MicSample> merged;
     merged.reserve(Mic.gMicEvents.size());
     for (const auto& s : Mic.gMicEvents)
@@ -158,7 +194,6 @@ bool writeMicCsv(const std::string& path = write_file)
         }
     }
 
-    // zapisz do csv
     std::ofstream f(path, std::ios::out | std::ios::trunc);
     if (!f)
     {
@@ -182,11 +217,13 @@ bool writeMicCsv(const std::string& path = write_file)
 
     return true;
 }
-// odczytywanie z csv czas - wartosc
-bool loadCsvSimple(const std::string &path,
-                   char sep = ',', // separator
-                   bool hasHeader = true,
-                   double timeScale = 1.0) // 1.0 gdy time_s w s; 0.001 gdy w ms
+
+/// Wczytuje wejściowy sygnał akustyczny `(czas, wartość)` z pliku CSV oraz dzieli go
+/// na okna emisji (`gWinPackets`) o czasie trwania `window_ms` [ms].
+bool loadCsvSimple(const std::string& path,
+    char sep = ',',
+    bool hasHeader = true,
+    double timeScale = 1.0)
 {
     tSec.clear();
     y.clear();
@@ -199,121 +236,147 @@ bool loadCsvSimple(const std::string &path,
         Red::Failure("Failed to open file " + path + " -> error: " + strerror(errno));
         return false;
     }
+
     std::string line;
     if (hasHeader)
+    {
         std::getline(f, line);
+    }
     std::cout << line << std::endl;
 
     while (std::getline(f, line))
     {
         if (line.empty())
+        {
             continue;
+        }
         size_t pos = line.find(sep);
         if (pos == std::string::npos)
+        {
             continue;
+        }
 
         double t = std::stod(line.substr(0, pos)) * timeScale;
         double v = std::stod(line.substr(pos + 1));
         tSec.push_back(t);
         y.push_back((float)v);
     }
+
     if (tSec.empty())
     {
         f.close();
         return false;
     }
 
-    // Stale 5 ms
-    const double win_s = window_ms / 1000; // 5 ms w sekundach
+    const double win_s = window_ms / 1000;
     const double t0 = tSec.front();
     const double tEnd = tSec.back();
     const size_t nWin = (size_t)std::floor((tEnd - t0) / win_s) + 1;
 
-    // Przygotuj pakiety i winMean jako amplitude
     gWinPackets.clear();
     gWinPackets.resize(nWin);
     winMean.assign(nWin, 0.0f);
     std::vector<float> maxAbs(nWin, 0.0f);
 
-    // Zainicjuj tEmit dla ka�dego okna
+    // Wyznaczenie czasu emisji tEmit dla każdego kolejnego okna
     for (size_t k = 0; k < nWin; ++k)
     {
         gWinPackets[k].tEmit = float(t0 + k * win_s);
     }
 
-    // Rozdziel pr�bki do okien
+    // Przypisanie próbek do odpowiednich okien czasowych
     for (size_t i = 0; i < tSec.size(); ++i)
     {
         size_t k = (size_t)((tSec[i] - t0) / win_s);
         if (k >= nWin)
+        {
             k = nWin - 1;
+        }
 
-        float tRel = float(tSec[i] - (t0 + k * win_s)); // czas wzgl startu okna
+        float tRel = float(tSec[i] - (t0 + k * win_s));
         gWinPackets[k].times.push_back(tRel);
         gWinPackets[k].values.push_back(y[i]);
 
         float a = std::fabs(y[i]);
         if (a > maxAbs[k])
+        {
             maxAbs[k] = a;
+        }
     }
 
-    // Ustal amplitude i dla zgodno�ci wpisz j� te� do winMean
+    // Zapisanie szczytowej amplitudy każdego okna
     for (size_t k = 0; k < nWin; ++k)
     {
-        gWinPackets[k].amplitude = maxAbs[k]; // max(y)
+        gWinPackets[k].amplitude = maxAbs[k];
         winMean[k] = maxAbs[k];
     }
+
     f.close();
     return true;
 }
 
-// �rednia okna odpowiadaj�cego czasowi t [s]
+// ============================================================================
+// Funkcje pomocnicze okien emisji, geometrii i pomiaru wydajności
+// ============================================================================
+
+/// Zwraca amplitudę okna odpowiadającego podanej chwili czasu `t_sec` [s].
 float getAtTime(double t_sec)
 {
     if (!gWinPackets.empty())
     {
-        const double win_s = window_ms / 1000; // 5 ms
+        const double win_s = window_ms / 1000;
         size_t k = (size_t)std::floor((t_sec + 1e-9) / win_s);
         if (k >= gWinPackets.size())
+        {
             return 0.0f;
-        return gWinPackets[k].amplitude; // amplituda okna
+        }
+        return gWinPackets[k].amplitude;
     }
-    // Fallback do starego
+
     if (winMean.empty())
+    {
         return 0.0f;
+    }
     const double idx = (t_sec * 1000.0 + 1e-3) / double(window_ms);
     size_t k = (size_t)std::floor(idx);
     if (k >= winMean.size())
+    {
         return 0.0f;
+    }
     return winMean[k];
 }
 
+/// Przełącza symulator na następne okno emisji w pakiecie `gWinPackets`.
 static bool beginNextWindow()
 {
     if (current_wave->gWinIdx >= current_wave->gWinPackets.size() - 1)
+    {
         return false;
-    // if(gWinPackets[gWinIdx].times.size() < 2) return false;
+    }
     current_wave->gWinIdx++;
     if (current_wave->gWinPackets[current_wave->gWinIdx].times.size() < 2)
+    {
         return false;
-    first = true; // nowa fala
+    }
+    first = true;
     return true;
 }
 
+/// Oblicza pole powierzchni trójkąta rozpiętego na węzłach `(a, b, c)` siatki fali.
 float calculateTriangleArea(shared_ptr<Wave> wave, const std::vector<ray>& nodes, int a, int b, int c)
 {
     vec3f ab = wave->nodes[b].position - wave->nodes[a].position;
     vec3f ac = wave->nodes[c].position - wave->nodes[a].position;
     vec3f cross = vec3f::cross(ab, ac);
-    return 0.5f * cross.length(); // funkcja do obliczania pola
+    return 0.5f * cross.length();
 }
 
+/// Oblicza i wypisuje liczbę klatek na sekundę (FPS) oraz statystykę dużych trójkątów siatki.
 void calculateFPS()
 {
     double currentTime = glfwGetTime();
     frameCount++;
 
-    
     if (currentTime - previousTime >= 1.0)
     {
         fps = frameCount / (currentTime - previousTime);
@@ -321,13 +384,26 @@ void calculateFPS()
 
         frameCount = 0;
         previousTime = currentTime;
-        // for (auto& wave : waves)
-        //     printOversizedTriangles(wave, 0.05f);
         printOversizedTriangles(current_wave, tank.dims, 0.05f);
     }
-} // pokaz ile fps ma program
+}
 
-void mouse_button_callback(GLFWwindow *window, int button, int action, int mods)
+/// Rejestruje pomiar czasu w buforze kołowym statystyk wydajności.
+double PushTime(clock_t rawtm, double* buffer, int buffer_len, int& buffer_index, double multiplier = 1.0f)
+{
+    double tm = (((double)rawtm) / (double)CLOCKS_PER_SEC) * multiplier;
+
+    buffer[buffer_index] = tm;
+    buffer_index = (buffer_index + 1) % buffer_len;
+    return tm;
+}
+
+// ============================================================================
+// Wywołania zwrotne GLFW i obsługa kamery 3D
+// ============================================================================
+
+/// Obsługuje wciśnięcie i zwolnienie prawego przycisku myszy do obracania kamery.
+void mouse_button_callback(GLFWwindow* window, int button, int action, int mods)
 {
     if (button == GLFW_MOUSE_BUTTON_RIGHT)
     {
@@ -341,37 +417,51 @@ void mouse_button_callback(GLFWwindow *window, int button, int action, int mods)
             firstMouse = true;
         }
     }
-} // do obslugi myszki w opengl
+}
 
-void scroll_callback(GLFWwindow *window, double xoffset, double yoffset)
+/// Przybliża lub oddala kamerę wzdłuż kierunku patrzenia za pomocą kółka myszy.
+void scroll_callback(GLFWwindow* window, double xoffset, double yoffset)
 {
-    // Zmiana odleglosci kamery za pomoca scrolla
     cameraPos += cameraFront * static_cast<float>(yoffset) * 0.5f;
 }
 
-static void glfwErrorCallback(int code, const char *desc) { fprintf(stderr, "GLFW[%d]: %s\n", code, desc); }
+/// Wypisuje komunikaty błędów biblioteki GLFW na standardowe wyjście błędów.
+static void glfwErrorCallback(int code, const char* desc)
+{
+    fprintf(stderr, "GLFW[%d]: %s\n", code, desc);
+}
 
-void processInput(GLFWwindow *window)
+/// Przetwarza wejście z klawiatury (WSAD) do przemieszczania kamery w przestrzeni 3D.
+void processInput(GLFWwindow* window)
 {
     float cameraSpeed = 2.5f * deltaTime;
 
-    // Zmiana wysokosci kamery za pomoca klawiszy W i S
     if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS)
+    {
         cameraPos.y += cameraSpeed;
+    }
     if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS)
+    {
         cameraPos.y -= cameraSpeed;
+    }
 
-    // Poruszanie kamera w plaszczyznie XZ za pomoca klawiszy A i D
     if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS)
+    {
         cameraPos -= glm::normalize(glm::cross(cameraFront, cameraUp)) * cameraSpeed;
+    }
     if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS)
+    {
         cameraPos += glm::normalize(glm::cross(cameraFront, cameraUp)) * cameraSpeed;
+    }
 }
 
-void mouse_callback(GLFWwindow *window, double xpos, double ypos)
+/// Aktualizuje kąty obrotu kamery (`yaw`, `pitch`) podczas ruchu myszą z wciśniętym PPM.
+void mouse_callback(GLFWwindow* window, double xpos, double ypos)
 {
     if (!mousePressed)
+    {
         return;
+    }
 
     if (firstMouse)
     {
@@ -393,32 +483,44 @@ void mouse_callback(GLFWwindow *window, double xpos, double ypos)
     pitch += yoffset;
 
     if (pitch > 89.0f)
+    {
         pitch = 89.0f;
+    }
     if (pitch < -89.0f)
+    {
         pitch = -89.0f;
+    }
 
     glm::vec3 front;
     front.x = cos(glm::radians(yaw)) * cos(glm::radians(pitch));
     front.y = sin(glm::radians(pitch));
     front.z = sin(glm::radians(yaw)) * cos(glm::radians(pitch));
     cameraFront = glm::normalize(front);
-} // tez myszka w opengl
+}
 
-void framebuffer_size_callback(GLFWwindow *window, int width, int height)
+/// Dopasowuje obszar renderowania OpenGL (`glViewport`) po zmianie rozmiaru okna.
+void framebuffer_size_callback(GLFWwindow* window, int width, int height)
 {
     glViewport(0, 0, width, height);
 }
 
+// ============================================================================
+// Krok symulacji oraz interfejs użytkownika Dear ImGui
+// ============================================================================
+
+/// Wykonuje pojedynczy krok symulacji: wygasza słabe węzły, zarządza przejściem między
+/// kolejnymi oknami emisji, zapisuje wynik po zakończeniu ostatniego okna oraz wywołuje fizykę.
 void StepSimulation(shared_ptr<Wave> wave)
 {
-    wave->pruneSlowNodes(getAtTime((current_wave->gWinIdx)*window_ms / 1000.0f), time_passed);
+    wave->pruneSlowNodes(getAtTime((current_wave->gWinIdx) * window_ms / 1000.0f), time_passed);
+
     if (wave->nodes.empty())
     {
         ktore_odbicie = 0;
         time_T2_prev.swap(time_T2);
 
-        // Domknij wszystkie wci�� wisz�ce odbicia z poprzedniej ramki
-        for (auto &buf : Mic.wektorPrev)
+        // Domknięcie wszystkich niedopasowanych buforów odbić z poprzedniego okna
+        for (auto& buf : Mic.wektorPrev)
         {
             if (!buf.empty())
             {
@@ -428,12 +530,11 @@ void StepSimulation(shared_ptr<Wave> wave)
         }
 
         Mic.gPrevHits.swap(Mic.gCurrHits);
-
         Mic.wektorPrev.swap(Mic.wektorCurr);
         Mic.wektorCurr.clear();
 
         Mic.gCurrHits.clear();
-        Mic.gPrevTaken.assign(Mic.gPrevHits.size(), 0); // reset znacznik�w
+        Mic.gPrevTaken.assign(Mic.gPrevHits.size(), 0);
 
         time_T2.clear();
         if (current_wave->gWinIdx >= windows_number - 1 || !beginNextWindow())
@@ -443,19 +544,20 @@ void StepSimulation(shared_ptr<Wave> wave)
             simulate = false;
             std::cout << "\n>>> SYMULACJA ZAKONCZONA (ZAPISANO 10 OKIEN DO CSV) <<<\n\n";
         }
-        // rewind_punkt = false;
     }
+
     updatePhysics(dt, window_ms, time_passed, wave, source, Mic, tank, Obstacle);
 }
 
+/// Buduje i renderuje panele kontrolne oraz diagnostyczne interfejsu Dear ImGui.
 void DrawGUI()
 {
-    //---IMGUI---
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
     ImGui::NewFrame();
     ImGui::SetWindowSize(ImVec2(200, 200));
 
+    // Panel sterowania uruchamianiem symulacji
     ImGui::Begin("Start/Stop");
     if (ImGui::Button("Start"))
     {
@@ -467,6 +569,7 @@ void DrawGUI()
     }
     ImGui::End();
 
+    // Panel konfiguracji mikrofonu, źródła dźwięku oraz zbiornika wodnego
     ImGui::Begin("Parametry");
     ImGui::Text("Mikrofon");
     ImGui::InputFloat("Mic x", &Mic.mic_x, 0.1f, Mic.mic_x);
@@ -475,6 +578,7 @@ void DrawGUI()
     ImGui::InputFloat("Mic_vel x", &Mic.mic_velocity.x, 5.0f, Mic.mic_velocity.x);
     ImGui::InputFloat("Mic_vel y", &Mic.mic_velocity.y, 5.0f, Mic.mic_velocity.y);
     ImGui::InputFloat("Mic_vel z", &Mic.mic_velocity.z, 5.0f, Mic.mic_velocity.z);
+
     ImGui::Text("Zrodlo");
     ImGui::InputFloat("Src x", &source.src_x, 0.1f, source.src_x);
     ImGui::InputFloat("Src y", &source.src_y, 0.1f, source.src_y);
@@ -484,14 +588,14 @@ void DrawGUI()
     ImGui::InputFloat("Src_vel z", &source.velocity.z, 5.0f, source.velocity.z);
 
     ImGui::Text("Zbiornik wodny");
-    const char* bottom_items[] = {
+    const char* bottom_items[] =
+    {
         "0: Bazowe",
         "1: Testowe pofalowane dno",
         "2: Wlasne dane (wkrotce)"
     };
     if (ImGui::Combo("Typ dna", &tank.bottomMode, bottom_items, IM_ARRAYSIZE(bottom_items)))
     {
-        // Po zmianie typu dna w GUI przebudowujemy granice zbiornika
         tank.RebuildBoundaries();
     }
 
@@ -506,17 +610,20 @@ void DrawGUI()
     }
     ImGui::End();
 
+    // Panel statystyk wydajności symulacji i renderowania
     auto avg = [](double* buf, int len)
-    {
-        double sum = 0;
-        for(int i = 0; i < len; i++)
-            sum += buf[i];
-        return sum / (double)len;
-    };
+        {
+            double sum = 0;
+            for (int i = 0; i < len; i++)
+            {
+                sum += buf[i];
+            }
+            return sum / (double)len;
+        };
 
     ImGui::Begin("Performance");
 
-    ImGui::Text("FPS (%i): %f", RENDER_TIMES_KEPT, 1.0/last_frame_time);
+    ImGui::Text("FPS (%i): %f", RENDER_TIMES_KEPT, 1.0 / last_frame_time);
     ImGui::InputInt("Steps per frame", &steps_per_frame, 1, 5);
 
     ImGui::Text("Time passed: %f", time_passed);
@@ -531,11 +638,12 @@ void DrawGUI()
     double vavg = avg(vertex_times, VERTICES_PER_SEC_KEPT);
     ImGui::Text("vertices/s avg: (%i): %f", VERTICES_PER_SEC_KEPT, vavg);
 
-    if(vertices_per_sec_avg_max < vavg)
+    if (vertices_per_sec_avg_max < vavg)
+    {
         vertices_per_sec_avg_max = vavg;
+    }
 
     ImGui::Text("MAX vertices/s avg: (%i): %f", VERTICES_PER_SEC_KEPT, vertices_per_sec_avg_max);
-
     ImGui::Text("Vertices: %i", current_wave->nodes.size());
 
     ImGui::End();
@@ -544,27 +652,21 @@ void DrawGUI()
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 }
 
-double PushTime(clock_t rawtm, double* buffer, int buffer_len, int& buffer_index, double multiplier = 1.0f)
-{
-    double tm = (((double)rawtm) / (double)CLOCKS_PER_SEC) * multiplier;
+// ============================================================================
+// Punkt wejścia aplikacji (main)
+// ============================================================================
 
-    buffer[buffer_index] = tm;
-    buffer_index = (buffer_index + 1) % buffer_len;
-    return tm;
-}
-
-//---------------------
-//--------MAIN---------
-//---------------------
 int main()
 {
     glfwSetErrorCallback(glfwErrorCallback);
     if (!glfwInit())
+    {
         return -1;
+    }
 
-    bool pokazano_dane = false; // testowe, do usuniecia
+    bool pokazano_dane = false;
 
-    GLFWwindow *window = glfwCreateWindow(screen_width, screen_height, "Symulacja", NULL, NULL);
+    GLFWwindow* window = glfwCreateWindow(screen_width, screen_height, "Symulacja", NULL, NULL);
     if (!window)
     {
         glfwTerminate();
@@ -580,41 +682,35 @@ int main()
 
     printf("Current path: %s\n", std::filesystem::current_path().string().c_str());
 
-    // Wczytaj plik csv (ze sciezki wyzej)
+    // Wczytanie wejściowego pliku CSV z sygnałem akustycznym
     if (!loadCsvSimple(file, ',', /*hasHeader=*/true))
     {
-        Red::Failure("CSV: nie wczytano �adnych danych\n");
+        Red::Failure("CSV: nie wczytano zadnych danych\n");
     }
     else
     {
         std::cout << "CSV: wczytano " << tSec.size()
-                  << " wierszy" << std::endl;
+            << " wierszy" << std::endl;
     }
-    
+
     glfwSetFramebufferSizeCallback(window, framebuffer_size_callback);
     glfwSetCursorPosCallback(window, mouse_callback);
     glfwSetMouseButtonCallback(window, mouse_button_callback);
     glfwSetScrollCallback(window, scroll_callback);
     glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
 
-    // Rzeczy od ImGui
+    // Inicjalizacja kontekstu Dear ImGui
     IMGUI_CHECKVERSION();
-    ImGui::CreateContext(); // inicjalizacja ImGui
-    ImGuiIO &io = ImGui::GetIO();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
     (void)io;
-    ImGui::StyleColorsDark();                   // ciemny motyw imgui
-    ImGui_ImplGlfw_InitForOpenGL(window, true); // setup
+    ImGui::StyleColorsDark();
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
 
     current_wave = make_shared<Wave>(inv_fp, dt, windows_number, gWinPackets);
 
-    // auto cb = make_shared<CollisionBox>(vec3f{-1, 0, 0}, vec3f{1, 1, 1}, vec3f{2.5, 1, 1});
-    // current_wave->AddCollisionObject(cb);
-
-    // auto dno = make_shared<CollisionHeightmap>(41, 31, 0.5f, tank.dims.width, tank.dims.depth);
-    // dno->printStats();
-    // current_wave->AddCollisionObject(dno);
-
+    // Główna pętla renderowania i symulacji
     while (!glfwWindowShouldClose(window))
     {
         clock_t frame_start = clock();
@@ -638,16 +734,18 @@ int main()
         glMatrixMode(GL_MODELVIEW);
         glLoadMatrixf(&view[0][0]);
 
+        // Inicjalizacja stanu początkowego oraz czoła fali dla nowego okna emisji
         if (first && !rewind_punkt)
         {
-            // glfwSetTime(0.0);  // wyzeruj stoper
             time_passed = 0.0f;
-            // microphone
+
+            // Przywrócenie pozycji i prędkości mikrofonu z końca poprzedniego okna
             Mic.mic_x = Mic.rewind_point.x;
             Mic.mic_y = Mic.rewind_point.y;
             Mic.mic_z = Mic.rewind_point.z;
             Mic.mic_velocity = Mic.rewind_vel;
-            // source
+
+            // Przywrócenie pozycji i prędkości źródła z końca poprzedniego okna
             source.src_x = source.rewind_point.x;
             source.src_y = source.rewind_point.y;
             source.src_z = source.rewind_point.z;
@@ -659,7 +757,6 @@ int main()
             if (serio_first)
             {
                 serio_first = false;
-                // Zbuduj geometri� dla mikrofonu i �r�d�a
                 const int SUBDIV_RIGID = 2;
 
                 Mic.verts.clear();
@@ -670,25 +767,19 @@ int main()
                 source_tri.clear();
                 buildIcosphereNodesTris(source.radius, SUBDIV_RIGID, source.verts, source_tri);
 
-                // Bufory GPU :
                 buildBuffersFor(Mic.verts, microphone, gMicGL, /*dynamic=*/false);
                 buildBuffersFor(source.verts, source_tri, gSrcGL, /*dynamic=*/false);
             }
 
-            // buildSphereBuffers(/*dynamic=*/true); 
-            // buildBuffersFor(current_wave->nodes, current_wave->triangles, gWaveGL, /*dynamic=*/true);
-
-            // po zbudowaniu dwudziestoscianu
-            
-            // gBlindRadius = 2.5f;
-
             first = false;
         }
+
+        // Wykonanie pakietu kroków fizyki w bieżącej klatce
         if (simulate)
         {
             clock_t total_tm = 0;
             int total_vertices = 0;
-            for(int i = 0; i < steps_per_frame; i++)
+            for (int i = 0; i < steps_per_frame; i++)
             {
                 total_vertices += vertex_times[vertex_times_index] = (double)current_wave->nodes.size();
                 clock_t sim_start = clock();
@@ -698,6 +789,7 @@ int main()
 
                 time_passed += dt;
 
+                // Zapisanie stanu kinematycznego obiektów po upływie czasu trwania pojedynczego okna emisji
                 if (time_passed / dt >= (window_ms / 1000.0f) / dt && rewind_punkt)
                 {
                     Mic.rewind_point = vec3f(Mic.mic_x, Mic.mic_y, Mic.mic_z);
@@ -707,24 +799,18 @@ int main()
                     rewind_punkt = false;
                 }
             }
+
             last_physics_time = PushTime(total_tm, physics_times, PHYSICS_TIMES_KEPT, physics_times_index);
             total_physics_time += last_physics_time;
             last_vertices_per_second = total_vertices / last_physics_time;
-            vertex_times_index = (vertex_times_index+1) % VERTICES_PER_SEC_KEPT;
+            vertex_times_index = (vertex_times_index + 1) % VERTICES_PER_SEC_KEPT;
         }
 
-        
+        // Renderowanie sceny 3D (zbiornik, pofalowane dno, mikrofon oraz źródło dźwięku)
         clock_t render_start = clock();
-        //if(simulate || time_passed > 0.0001f)
-        //  RenderWave(current_wave, cameraPos, gWaveGL, Cube);
 
         RenderPool(cameraPos, tank.dims);
         RenderTankBottom(tank);
-
-        //for(auto o : current_wave->objects)
-        //{
-          //  RenderCollisionObject(current_wave, o);
-        //}
 
         updatePositionsFor(Mic.verts, gMicGL);
         RenderMicrophone(Mic, gMicGL);
@@ -737,9 +823,7 @@ int main()
         total_render_time += last_render_time;
 
         glfwPollEvents();
-
         DrawGUI();
-
         glfwSwapBuffers(window);
 
         clock_t frame_tm = clock() - frame_start;

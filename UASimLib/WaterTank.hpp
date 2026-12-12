@@ -1,9 +1,14 @@
-// WaterTank: reprezentacja srodowiska wodnego.
-// Odpowiedzialnosc:
-//  - Przechowywanie wymiarow geometrycznych zbiornika (Cuboid_dimensions).
-//  - Zarzadzanie trybem dna (plaskie / pofalowane testowe / wlasne dane) oraz scian bocznych.
-//  - Obsluga odbic promieni i ich kolizji z granicami zbiornika.
-//  - Uutrzymywanie mikrofonu i zrodla wewnatrz basenu.
+/**
+ * @file WaterTank.hpp
+ * @brief Reprezentacja zbiornika wodnego oraz obsługa odbić od jego granic.
+ *
+ * Definiuje klasę `WaterTank` przechowującą wymiary geometryczne basenu
+ * (`Cuboid_dimensions`) oraz zarządzającą trybem ukształtowania dna
+ * (płaskie, testowe pofalowane oparte na `CollisionHeightmap` lub własne dane).
+ * Odpowiada za utrzymywanie źródła i mikrofonu wewnątrz akwenu oraz za
+ * przetwarzanie odbić węzłów fali zarówno od płaskich ścian/lustra wody,
+ * jak i od pofalowanego dna (ciągła detekcja kolizji CCD).
+ */
 
 #pragma once
 
@@ -13,6 +18,7 @@
 #include <algorithm>
 
 #include "RedCppLib/RedCppLib.hpp"
+
 using Red::vec2f;
 using Red::vec3f;
 using Red::vec3i;
@@ -23,31 +29,47 @@ using Red::vec3i;
 #include "wave.hpp"
 #include "microphone.hpp"
 
+/// Środowisko wodne (basen) ograniczające propagację fal akustycznych oraz ruch obiektów.
 class WaterTank
 {
 public:
-    // Dostepne tryby pracy dna zbiornika (dostepne beda do wyboru w GUI)
+    // ========================================================================
+    // Tryby geometrii dna oraz pola opisujące zbiornik
+    // ========================================================================
+
+    /// Dostępne warianty ukształtowania dna zbiornika wybierane w interfejsie ImGui.
     enum BottomMode : int
     {
-        BOTTOM_FLAT = 0,       // Plaskie dno na glebokosci -height/2 (bazowe zachowanie symulatora)
-        BOTTOM_TEST = 1,  // Testowe pofalowane dno (funkcja sin/cos)
-        BOTTOM_CUSTOM = 2      // Wlasne dane batymetryczne (miejsce na rozbudowe)
+        /// Płaskie dno na głębokości `y = -height / 2 + y_offset` (bazowy model odbicia).
+        BOTTOM_FLAT = 0,
+
+        /// Testowe pofalowane dno wygenerowane analitycznie (funkcja sin/cos) jako siatka wysokości.
+        BOTTOM_TEST = 1,
+
+        /// Tryb zarezerwowany pod wczytywanie własnych danych batymetrycznych.
+        BOTTOM_CUSTOM = 2
     };
 
-    // Wymiary prostopadloscianu basenu
+    /// Wymiary zewnętrzne oraz przesunięcie środka prostopadłościennego basenu [m].
     Cuboid_dimensions dims;
 
-    // Aktualnie wybrany tryb dna 
+    /// Aktualnie aktywny tryb ukształtowania dna (wartość z wyliczenia `BottomMode`).
     int bottomMode = BOTTOM_TEST;
 
-    // Wskaznik na obiekt pofalowanego dna (nullptr, gdy wybrane jest dno plaskie)
+    /// Wskaźnik na siatkę wysokości dna (ustawiony na `nullptr`, gdy wybrane jest dno płaskie).
     std::shared_ptr<CollisionHeightmap> bottomHeightmap = nullptr;
 
-    // Lista na obiekty graniczne 
+    /// Lista obiektów kolizyjnych reprezentujących nieregularne granice zbiornika.
     std::vector<std::shared_ptr<CollisionObject>> boundaryObjects;
+
+    /// Prekalkulowane prostopadłościany otaczające (AABB) dla obiektów z listy `boundaryObjects`.
     std::vector<Red::vec<float, 6>> boundaryAABBs;
 
-    // Inicjalizacja wymiarow zbiornika i budowa jego granic wedlug wybranego trybu
+    // ========================================================================
+    // Konstruktor i przebudowa granic zbiornika
+    // ========================================================================
+
+    /// Inicjalizuje zbiornik o zadanych wymiarach (`width`, `height`, `depth`) [m] i buduje jego granice.
     WaterTank(float width = 20.0f, float height = 6.0f, float depth = 15.0f, int initialBottomMode = BOTTOM_TEST)
         : bottomMode(initialBottomMode)
     {
@@ -61,7 +83,7 @@ public:
         RebuildBoundaries();
     }
 
-    // Przebudowuje obiekty kolizyjne granic zbiornika (wywolywane przy starcie oraz po kazdej zmianie opcji w GUI).
+    /// Przebudowuje obiekty kolizyjne granic zbiornika przy starcie oraz po każdej zmianie trybu w GUI.
     void RebuildBoundaries()
     {
         boundaryObjects.clear();
@@ -88,10 +110,16 @@ public:
         }
     }
 
-    // Funkcja odbicia jednowymiarowego dla plaskich granic prostopadloscianu
+    // ========================================================================
+    // Odbicia obiektów ruchomych oraz promieni fali od granic zbiornika
+    // ========================================================================
+
+    /// Realizuje jednowymiarowe odbicie sprężyste od granic przedziału `[minb, maxb]`
+    /// z minimalnym odsunięciem `eps = 1 mm`, aby zapobiec przyklejeniu do ściany.
+    /// Zwraca `-1` (odbicie od dolnej granicy), `+1` (od górnej) lub `0` (brak kolizji).
     static int Bounce1D(float& pos, float& vel, float minb, float maxb)
     {
-        const float eps = 0.001f; 
+        const float eps = 0.001f;
         if (pos < minb)
         {
             pos = minb + eps;
@@ -107,7 +135,7 @@ public:
         return 0;
     }
 
-    // Utrzymuje mikrofon oraz zrodlo dzwieku wewnatrz granic basenu
+    /// Utrzymuje ruchomy mikrofon oraz źródło dźwięku wewnątrz granic basenu (z uwzględnieniem promienia mikrofonu).
     void ConstrainRigidBodies(SoundSource& source, Microphone& Mic) const
     {
         const float halfW = 0.5f * dims.width;
@@ -115,30 +143,33 @@ public:
         const float halfD = 0.5f * dims.depth;
         const float micR = Mic.radius;
 
-        // Odbicia mikrofonu od scian basenu
+        // Odbicia mikrofonu od ścian bocznych, dna i lustra wody
         Bounce1D(Mic.mic_x, Mic.mic_velocity.x, -halfW + dims.x_offset + micR, halfW + dims.x_offset - micR);
         Bounce1D(Mic.mic_y, Mic.mic_velocity.y, -halfH + dims.y_offset + micR, halfH + dims.y_offset - micR);
         Bounce1D(Mic.mic_z, Mic.mic_velocity.z, -halfD + dims.z_offset + micR, halfD + dims.z_offset - micR);
 
-        // Odbicia zrodla dzwieku od scian basenu
+        // Odbicia źródła dźwięku od ścian basenu
         Bounce1D(source.src_x, source.velocity.x, -halfW + dims.x_offset, halfW + dims.x_offset);
         Bounce1D(source.src_y, source.velocity.y, -halfH + dims.y_offset, halfH + dims.y_offset);
         Bounce1D(source.src_z, source.velocity.z, -halfD + dims.z_offset, halfD + dims.z_offset);
     }
 
-    // Sprawdza ciagla detekcje kolizji (CCD) dla wszystkich promieni ze wszystkimi pofalowanymi granicami zbiornika
+    /// Wykonuje ciągłą detekcję kolizji (CCD) wszystkich węzłów fali z zarejestrowanymi
+    /// obiektami granicznymi (np. pofalowanym dnem `CollisionHeightmap`).
     void ProcessRayCollisionsCCD(float dt, float time_passed, std::vector<ray>& nodes)
     {
         if (boundaryObjects.empty())
+        {
             return;
+        }
 
-        // Aktualizacja AABB wszystkich granic
+        // Aktualizacja brył otaczających AABB wszystkich granic
         for (size_t i = 0; i < boundaryObjects.size(); ++i)
         {
             boundaryObjects[i]->GetAABB(boundaryAABBs[i]);
         }
 
-        // Test kolizji dla kazdego promienia fali
+        // Test przecięcia każdego węzła fali po wstępnej filtracji AABB
         for (auto& r : nodes)
         {
             ray_collision rc;
@@ -152,7 +183,9 @@ public:
                 {
                     inside_aabb = (r.position[ii] >= aabb[ii] && r.position[ii] <= aabb[ii + 3]);
                     if (!inside_aabb)
+                    {
                         break;
+                    }
                 }
 
                 if (inside_aabb)
@@ -170,7 +203,8 @@ public:
         }
     }
 
-    // Obsluguje odbicia pojedynczego promienia od plaskich scian, lustra wody oraz plaskiego dna (jesli brak pofalowanego dna).
+    /// Obsługuje odbicia pojedynczego węzła fali od płaskich ścian bocznych, lustra wody oraz płaskiego dna
+    /// wraz z przypisanymi współczynnikami tłumienia energii (ściany/dno: 0.5, lustro wody: 0.3).
     void ProcessFlatBoundaryForRay(float time_passed, int nodeIdx, ray& r) const
     {
         const float halfW = 0.5f * dims.width;
@@ -181,25 +215,25 @@ public:
         auto& v = r.velocity;
         auto& energy = r.energy;
 
-        // 1. Odbicie od scian bocznych X (lewa / prawa): tlumienie 0.5
+        // 1. Odbicie od ścian bocznych X (lewa / prawa): tłumienie 50%
         int sideX = Bounce1D(p.x, v.x, -halfW + dims.x_offset, halfW + dims.x_offset);
         if (sideX != 0)
         {
             energy *= 0.5f;
         }
 
-        // 2. Odbicie w osi Y (dno: tlumienie 0.5, lustro wody u gory: tlumienie 0.3)
+        // 2. Odbicie w osi Y (górna granica to lustro wody, dolna to płaskie dno)
         int sideY = Bounce1D(p.y, v.y, -halfH + dims.y_offset, halfH + dims.y_offset);
         if (sideY != 0)
         {
             if (sideY > 0)
             {
-                // Gorna granica basenu (lustro wody y = +halfH)
+                // Lustro wody (y = +halfH + y_offset): tłumienie 70% (zachowane 30% energii)
                 energy *= 0.3f;
             }
             else
             {
-                // Dolna granica basenu (plaskie dno y = -halfH)
+                // Płaskie dno (y = -halfH + y_offset): tłumienie 50%
                 energy *= 0.5f;
 
                 static int licznik_dna = 0;
@@ -212,7 +246,7 @@ public:
             }
         }
 
-        // 3. Odbicie od scian bocznych Z (przednia / tylna): tlumienie 0.5
+        // 3. Odbicie od ścian bocznych Z (przednia / tylna): tłumienie 50%
         int sideZ = Bounce1D(p.z, v.z, -halfD + dims.z_offset, halfD + dims.z_offset);
         if (sideZ != 0)
         {
@@ -221,10 +255,13 @@ public:
     }
 
 private:
+    /// Dodaje obiekt graniczny do listy kolizyjnej zbiornika i zapisuje jego bryłę otaczającą AABB.
     void RegisterBoundaryObject(std::shared_ptr<CollisionObject> obj)
     {
         if (!obj)
+        {
             return;
+        }
         boundaryObjects.push_back(obj);
         Red::vec<float, 6> aabb;
         obj->GetAABB(aabb);
